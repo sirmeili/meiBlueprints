@@ -89,6 +89,15 @@ class ValidateRepoTest(unittest.TestCase):
             [f"{rel}: blueprint.domain is 'automation' but the folder expects 'script'"],
         )
 
+    def test_blueprint_outside_known_folders_is_reported(self):
+        rel = "blueprints/misc/stray.yaml"
+        (self.root / "blueprints" / "misc").mkdir()
+        self.add(rel, blueprint(rel, domain="misc"))
+        self.assertEqual(
+            validate_repo(self.root),
+            [f"{rel}: must be in blueprints/automation, blueprints/script or blueprints/template"],
+        )
+
     def test_source_url_must_point_at_own_file_on_main(self):
         rel = "blueprints/automation/moved.yaml"
         self.add(rel, blueprint(rel, source_url=BASE + "blueprints/automation/old_name.yaml"))

@@ -10,6 +10,7 @@ from pathlib import Path
 import yaml
 
 SOURCE_URL_BASE = "https://github.com/sirmeili/meiBlueprints/blob/main/"
+DOMAINS = ("automation", "script", "template")
 
 
 class InputRef(str):
@@ -48,8 +49,13 @@ def validate_file(root, path):
         return problems + [f"{rel}: no blueprint: block at the top level"]
 
     meta = data["blueprint"]
-    folder = path.relative_to(root / "blueprints").parts[0]
-    if meta.get("domain") != folder:
+    parts = path.relative_to(root / "blueprints").parts
+    folder = parts[0] if len(parts) == 2 else None
+    if folder not in DOMAINS:
+        problems.append(
+            f"{rel}: must be in blueprints/automation, blueprints/script or blueprints/template"
+        )
+    elif meta.get("domain") != folder:
         problems.append(
             f"{rel}: blueprint.domain is '{meta.get('domain')}' but the folder expects '{folder}'"
         )
