@@ -21,3 +21,11 @@ https://github.com/sirmeili/meiBlueprints/blob/main/blueprints/automation/<name>
 
 Each blueprint's `source_url` points at its own file, so **Re-import blueprint** pulls updates.
 Keep file paths stable once a blueprint is in use.
+
+## Validating
+
+CI checks every blueprint on pull requests and pushes to `main`. To run the same check locally:
+
+```
+pip install pyyaml && python scripts/validate_blueprints.py
+```
