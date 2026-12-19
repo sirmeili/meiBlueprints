@@ -10,6 +10,12 @@ Home Assistant blueprints by sirmeili.
 | `blueprints/script/` | Script blueprints |
 | `blueprints/template/` | Template entity blueprints |
 
+## Blueprints
+
+| Name | Description | Doc | YAML |
+|---|---|---|---|
+| Bathroom humidity vent fan | Runs a bathroom vent fan when a shower makes humidity rise fast, until the room is dry again; also times out manual runs. | [Doc](blueprints/automation/bathroom_humidity_fan.md) | [YAML](blueprints/automation/bathroom_humidity_fan.yaml) |
+
 ## Importing
 
 In Home Assistant go to **Settings → Automations & scenes → Blueprints → Import blueprint**

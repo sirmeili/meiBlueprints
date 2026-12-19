@@ -1,0 +1,281 @@
+blueprint:
+  name: Bathroom humidity vent fan
+  description: >-
+    Turns a bathroom vent fan on when humidity starts rising fast (a shower) or
+    passes a hard limit. Keeps it on until humidity is back near where it was when
+    the rise started and has stopped climbing, or has leveled off. Runs your alert
+    actions if the fan can't clear the room in time. Also shuts off manual fan runs
+    after a set time when the room isn't getting humid, even across restarts.
+
+    Needs a Derivative helper on the humidity sensor (unit time: minutes,
+    time window 5 min, max sub-interval 1 min) for the rate input, and a Timer
+    helper with "Restore" turned on for the manual timer input.
+  domain: automation
+  author: Frank Thompson
+  source_url: https://github.com/sirmeili/meiBlueprints/blob/main/blueprints/automation/bathroom_humidity_fan.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    devices:
+      name: Devices
+      icon: mdi:fan
+      input:
+        humidity_sensor:
+          name: Humidity sensor
+          selector:
+            entity:
+              domain: sensor
+              device_class: humidity
+        rate_sensor:
+          name: Humidity rate sensor
+          description: Derivative helper of the humidity sensor, in %/min.
+          selector:
+            entity:
+              domain: sensor
+        fan:
+          name: Vent fan
+          description: A fan or switch entity.
+          selector:
+            entity:
+              domain:
+                - fan
+                - switch
+        manual_timer:
+          name: Manual timer
+          description: >-
+            A Timer helper for this fan, with "Restore" turned on, so the manual
+            run countdown survives a Home Assistant restart. Use one per fan.
+          selector:
+            entity:
+              domain: timer
+    turn_on_settings:
+      name: Turning on
+      icon: mdi:water-percent
+      collapsed: true
+      input:
+        rise_rate:
+          name: Fast-rise rate
+          description: Turn on when humidity rises faster than this for 1 minute.
+          default: 1.0
+          selector:
+            number:
+              min: 0.2
+              max: 5
+              step: 0.1
+              unit_of_measurement: "%/min"
+              mode: box
+        high_humidity:
+          name: Hard limit
+          description: Also turn on if humidity stays above this for 2 minutes (backup if the rise was missed).
+          default: 75
+          selector:
+            number:
+              min: 50
+              max: 95
+              step: 1
+              unit_of_measurement: "%"
+    turn_off_settings:
+      name: Turning off
+      icon: mdi:fan-off
+      collapsed: true
+      input:
+        return_margin:
+          name: Return margin
+          description: Turn off once humidity is back within this much of where it was when the rise was detected, and is no longer rising.
+          default: 3
+          selector:
+            number:
+              min: 0
+              max: 15
+              step: 0.5
+              unit_of_measurement: "%"
+        level_margin:
+          name: Leveled-off margin
+          description: >-
+            On humid days the room may never get back down. If humidity stops
+            changing and is within this much of the starting point, turn off anyway.
+          default: 10
+          selector:
+            number:
+              min: 2
+              max: 25
+              step: 1
+              unit_of_measurement: "%"
+        min_runtime:
+          name: Minimum run time
+          default: 10
+          selector:
+            number:
+              min: 0
+              max: 60
+              unit_of_measurement: min
+        max_runtime:
+          name: Alert after
+          description: Run the alert actions if the room still isn't clear after this long.
+          default: 60
+          selector:
+            number:
+              min: 15
+              max: 240
+              unit_of_measurement: min
+        extra_runtime:
+          name: Extra run time after alert
+          description: Keep trying this much longer after the alert, then turn the fan off regardless.
+          default: 60
+          selector:
+            number:
+              min: 0
+              max: 240
+              unit_of_measurement: min
+        manual_runtime:
+          name: Manual run time
+          description: >-
+            Turn off a fan someone switched on by hand after this long. If the room
+            is getting humid by then, it switches to a normal humidity run instead.
+          default: 20
+          selector:
+            number:
+              min: 1
+              max: 120
+              unit_of_measurement: min
+    alert_settings:
+      name: Alert
+      icon: mdi:bell-alert
+      collapsed: true
+      input:
+        alert_actions:
+          name: Alert actions
+          description: >-
+            What to do when the fan can't clear the room, e.g. a phone notification.
+            Variables room_humidity and start_humidity are available in templates.
+          default: []
+          selector:
+            action: {}
+
+mode: single
+max_exceeded: silent
+
+variables:
+  humidity_sensor: !input humidity_sensor
+  rate_sensor: !input rate_sensor
+  rise_rate: !input rise_rate
+  high_humidity: !input high_humidity
+  return_margin: !input return_margin
+  level_margin: !input level_margin
+
+triggers:
+  - trigger: numeric_state
+    entity_id: !input rate_sensor
+    above: !input rise_rate
+    for:
+      minutes: 1
+    id: rising
+  - trigger: numeric_state
+    entity_id: !input humidity_sensor
+    above: !input high_humidity
+    for:
+      minutes: 2
+    id: high
+  - trigger: state
+    entity_id: !input fan
+    to: "on"
+    id: manual_start
+  - trigger: event
+    event_type: timer.finished
+    event_data:
+      entity_id: !input manual_timer
+    id: manual_end
+  - trigger: homeassistant
+    event: start
+    id: restart
+
+actions:
+  # Manual run starts: someone switched the fan on. (When a humidity run turns
+  # the fan on, this trigger is dropped because the run holds the automation.)
+  # The timer has Restore on, so the countdown survives a restart.
+  - if:
+      - condition: trigger
+        id: manual_start
+    then:
+      - action: timer.start
+        target:
+          entity_id: !input manual_timer
+        data:
+          duration:
+            minutes: !input manual_runtime
+      - stop: Manual run timer started
+
+  # Manual run ends, or Home Assistant started with the fan on and no countdown
+  # running (it expired while Home Assistant was down, or a humidity run was cut
+  # off by the restart). Room not humid: turn off. Room humid: humidity run.
+  - if:
+      - condition: trigger
+        id:
+          - manual_end
+          - restart
+    then:
+      - if:
+          - or:
+              - not:
+                  - condition: state
+                    entity_id: !input fan
+                    state: "on"
+              - and:
+                  - condition: trigger
+                    id: restart
+                  - not:
+                      - condition: state
+                        entity_id: !input manual_timer
+                        state: idle
+        then:
+          - stop: Nothing to do
+      - if:
+          - condition: numeric_state
+            entity_id: !input rate_sensor
+            below: !input rise_rate
+          - condition: numeric_state
+            entity_id: !input humidity_sensor
+            below: !input high_humidity
+        then:
+          - action: homeassistant.turn_off
+            target:
+              entity_id: !input fan
+          - stop: Manual run ended
+      # Room is humid: fall through into a humidity run.
+
+  # Humidity run
+  - variables:
+      start_humidity: "{{ states(humidity_sensor) | float(0) }}"
+      dry_target: >-
+        {% if trigger.id == 'rising' %}
+          {{ start_humidity + return_margin }}
+        {% else %}
+          {{ high_humidity - level_margin }}
+        {% endif %}
+  - action: homeassistant.turn_on
+    target:
+      entity_id: !input fan
+  - delay:
+      minutes: !input min_runtime
+  - wait_template: &clear >-
+      {% set h = states(humidity_sensor) | float(100) %}
+      {% set r = states(rate_sensor) | float(1) %}
+      {{ (h <= dry_target | float and r < 0.2)
+         or (-0.15 < r < 0.15 and h < start_humidity | float + level_margin) }}
+    timeout:
+      minutes: !input max_runtime
+    continue_on_timeout: true
+  - if:
+      - condition: template
+        value_template: "{{ not wait.completed }}"
+    then:
+      - variables:
+          room_humidity: "{{ states(humidity_sensor) }}"
+      - sequence: !input alert_actions
+      - wait_template: *clear
+        timeout:
+          minutes: !input extra_runtime
+        continue_on_timeout: true
+  - action: homeassistant.turn_off
+    target:
+      entity_id: !input fan
