@@ -229,6 +229,7 @@ trigger_variables:
   on_offset: !input on_offset
 
 variables:
+  fan_entity: !input fan
   rate_sensor: !input rate_sensor
   rise_rate: !input rise_rate
   high_humidity: !input high_humidity
@@ -238,8 +239,8 @@ variables:
   min_runtime: !input min_runtime
   max_runtime: !input max_runtime
   extra_runtime: !input extra_runtime
-  has_reference: >-
-    {{ reference_sensor | string not in ['', 'None'] and has_value(reference_sensor) }}
+  reference_configured: "{{ reference_sensor | string not in ['', 'None'] }}"
+  has_reference: "{{ reference_configured and has_value(reference_sensor) }}"
 
 triggers:
   - trigger: numeric_state
@@ -336,6 +337,7 @@ actions:
       peak_humidity: "{{ states(humidity_sensor) | float(0) }}"
       run_started: "{{ now().timestamp() }}"
       room_is_clear: false
+      fan_off: false
   - action: homeassistant.turn_on
     target:
       entity_id: !input fan
@@ -349,10 +351,12 @@ actions:
         - variables:
             peak_humidity: >-
               {{ [peak_humidity | float(0), states(humidity_sensor) | float(0)] | max }}
+            # The reference sensor is checked again on every pass, so a run that
+            # started while it was offline uses it once it is back.
             room_is_clear: &clear >-
               {% set h = states(humidity_sensor) | float(100) %}
               {% set r = states(rate_sensor) | float(1) %}
-              {% set ref_ok = has_reference and has_value(reference_sensor) %}
+              {% set ref_ok = reference_configured and has_value(reference_sensor) %}
               {% set ref = states(reference_sensor) | float(0) if ref_ok else 0 %}
               {% set not_rising = r < 0.2 %}
               {% set back_to_reference = ref_ok and h <= ref + off_offset %}
@@ -360,12 +364,25 @@ actions:
                  and h <= peak_humidity | float - drop_margin
                  and (not ref_ok or h <= ref + on_offset | float) %}
               {{ not_rising and (back_to_reference or settled) }}
+            # Someone switched the fan off by hand: treat it as "done".
+            fan_off: &fan_off "{{ is_state(fan_entity, 'off') }}"
       until:
         - condition: template
           value_template: >-
             {% set elapsed = now().timestamp() - run_started | float %}
-            {{ (elapsed >= min_runtime * 60 and room_is_clear)
+            {{ fan_off
+               or (elapsed >= min_runtime * 60 and room_is_clear)
                or elapsed >= max_runtime * 60 }}
+
+  # Fan switched off by hand during the run: end the run without an alert.
+  - if:
+      - condition: template
+        value_template: "{{ fan_off }}"
+    then:
+      - action: timer.cancel
+        target:
+          entity_id: !input manual_timer
+      - stop: Fan turned off by hand
 
   # Not settled in time: alert, then keep trying for the extra run time.
   - if:
@@ -374,7 +391,9 @@ actions:
     then:
       - variables:
           room_humidity: "{{ states(humidity_sensor) }}"
-          reference_humidity: "{{ states(reference_sensor) if has_reference else 'n/a' }}"
+          reference_humidity: >-
+            {{ states(reference_sensor)
+               if reference_configured and has_value(reference_sensor) else 'n/a' }}
       - sequence: !input alert_actions
       - variables:
           extra_started: "{{ now().timestamp() }}"
@@ -386,10 +405,11 @@ actions:
                 peak_humidity: >-
                   {{ [peak_humidity | float(0), states(humidity_sensor) | float(0)] | max }}
                 room_is_clear: *clear
+                fan_off: *fan_off
           until:
             - condition: template
               value_template: >-
-                {{ room_is_clear
+                {{ fan_off or room_is_clear
                    or now().timestamp() - extra_started | float >= extra_runtime * 60 }}
 
   - action: homeassistant.turn_off
