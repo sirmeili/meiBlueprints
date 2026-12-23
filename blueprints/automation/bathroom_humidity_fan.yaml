@@ -1,20 +1,22 @@
 blueprint:
   name: Bathroom humidity vent fan
   description: >-
-    Turns a bathroom vent fan on when humidity starts rising fast (a shower) or
-    passes a hard limit. Keeps it on until humidity is back near where it was when
-    the rise started and has stopped climbing, or has leveled off. Runs your alert
-    actions if the fan can't clear the room in time. Also shuts off manual fan runs
-    after a set time when the room isn't getting humid, even across restarts.
+    Turns a bathroom vent fan on when humidity starts rising fast (a shower), rises
+    well above a reference room nearby, or passes a hard limit. Keeps it on until
+    the bathroom is back near the reference room, or has come down from its peak and
+    stopped falling, so a shower that holds the room at a steady high humidity does
+    not switch the fan off. Runs your alert actions if the fan can't clear the room
+    in time. Also shuts off manual fan runs after a set time when the room isn't
+    getting humid, even across restarts.
 
-    Needs a Derivative helper on the humidity sensor (unit time: minutes,
-    time window 5 min, max sub-interval 1 min) for the rate input, and a Timer
-    helper with "Restore" turned on for the manual timer input.
+    Needs a Derivative helper on the humidity sensor (unit time: minutes, time window
+    5 min, max sub-interval 1 min) for the rate input, and a Timer helper with
+    "Restore" turned on for the manual timer input.
   domain: automation
   author: Frank Thompson
   source_url: https://github.com/sirmeili/meiBlueprints/blob/main/blueprints/automation/bathroom_humidity_fan.yaml
   homeassistant:
-    min_version: "2024.10.0"
+    min_version: "2025.4.0"
   input:
     devices:
       name: Devices
@@ -43,11 +45,22 @@ blueprint:
         manual_timer:
           name: Manual timer
           description: >-
-            A Timer helper for this fan, with "Restore" turned on, so the manual
-            run countdown survives a Home Assistant restart. Use one per fan.
+            A Timer helper for this fan, with "Restore" turned on, so the manual run
+            countdown survives a Home Assistant restart. Use one per fan.
           selector:
             entity:
               domain: timer
+        reference_sensor:
+          name: Reference humidity sensor (optional)
+          description: >-
+            A humidity sensor in a nearby room that isn't affected by showers, e.g.
+            the bedroom next door. It tells the automation what "normal" humidity is
+            right now. Leave empty to compare the bathroom only to itself.
+          default: ""
+          selector:
+            entity:
+              domain: sensor
+              device_class: humidity
     turn_on_settings:
       name: Turning on
       icon: mdi:water-percent
@@ -66,22 +79,78 @@ blueprint:
               mode: box
         high_humidity:
           name: Hard limit
-          description: Also turn on if humidity stays above this for 2 minutes (backup if the rise was missed).
-          default: 75
+          description: >-
+            Also turn on if humidity stays above this for 2 minutes (backup if the
+            rise was missed). Set it above the level the room reaches on humid days
+            without a shower.
+          default: 80
           selector:
             number:
               min: 50
               max: 95
               step: 1
               unit_of_measurement: "%"
+        on_offset:
+          name: Above reference to turn on
+          description: >-
+            With a reference sensor, also turn on when the bathroom stays this much
+            above the reference room for 2 minutes. Also the most the bathroom may be
+            above the reference when the fan stops because humidity leveled off.
+          default: 10
+          selector:
+            number:
+              min: 2
+              max: 30
+              step: 0.5
+              unit_of_measurement: "%"
     turn_off_settings:
       name: Turning off
       icon: mdi:fan-off
       collapsed: true
       input:
+        off_offset:
+          name: Above reference to turn off
+          description: >-
+            With a reference sensor, turn off once the bathroom is within this much
+            of the reference room and isn't rising. Set it a little above the gap the
+            two rooms normally have.
+          default: 5
+          selector:
+            number:
+              min: 0
+              max: 20
+              step: 0.5
+              unit_of_measurement: "%"
+        drop_margin:
+          name: Drop from peak
+          description: >-
+            Turn off once humidity has fallen at least this far below the highest
+            reading of the run and has stopped falling (and isn't rising). With a
+            reference sensor, the bathroom must also be within "Above reference to
+            turn on" of the reference room.
+          default: 5
+          selector:
+            number:
+              min: 1
+              max: 30
+              step: 0.5
+              unit_of_measurement: "%"
+        settled_rate:
+          name: Settled rate
+          description: >-
+            Humidity counts as "stopped falling" when it is dropping slower than
+            this.
+          default: 0.15
+          selector:
+            number:
+              min: 0.02
+              max: 1
+              step: 0.01
+              unit_of_measurement: "%/min"
+              mode: box
         return_margin:
-          name: Return margin
-          description: Turn off once humidity is back within this much of where it was when the rise was detected, and is no longer rising.
+          name: Return margin (no longer used)
+          description: Kept so existing automations keep loading. Has no effect.
           default: 3
           selector:
             number:
@@ -90,10 +159,8 @@ blueprint:
               step: 0.5
               unit_of_measurement: "%"
         level_margin:
-          name: Leveled-off margin
-          description: >-
-            On humid days the room may never get back down. If humidity stops
-            changing and is within this much of the starting point, turn off anyway.
+          name: Leveled-off margin (no longer used)
+          description: Kept so existing automations keep loading. Has no effect.
           default: 10
           selector:
             number:
@@ -147,7 +214,8 @@ blueprint:
           name: Alert actions
           description: >-
             What to do when the fan can't clear the room, e.g. a phone notification.
-            Variables room_humidity and start_humidity are available in templates.
+            Variables room_humidity, start_humidity, peak_humidity and
+            reference_humidity are available in templates.
           default: []
           selector:
             action: {}
@@ -155,13 +223,23 @@ blueprint:
 mode: single
 max_exceeded: silent
 
-variables:
+trigger_variables:
   humidity_sensor: !input humidity_sensor
+  reference_sensor: !input reference_sensor
+  on_offset: !input on_offset
+
+variables:
   rate_sensor: !input rate_sensor
   rise_rate: !input rise_rate
   high_humidity: !input high_humidity
-  return_margin: !input return_margin
-  level_margin: !input level_margin
+  drop_margin: !input drop_margin
+  settled_rate: !input settled_rate
+  off_offset: !input off_offset
+  min_runtime: !input min_runtime
+  max_runtime: !input max_runtime
+  extra_runtime: !input extra_runtime
+  has_reference: >-
+    {{ reference_sensor | string not in ['', 'None'] and has_value(reference_sensor) }}
 
 triggers:
   - trigger: numeric_state
@@ -176,6 +254,14 @@ triggers:
     for:
       minutes: 2
     id: high
+  - trigger: template
+    value_template: >-
+      {{ reference_sensor | string not in ['', 'None']
+         and has_value(reference_sensor) and has_value(humidity_sensor)
+         and states(humidity_sensor) | float(0) - states(reference_sensor) | float(100) > on_offset | float }}
+    for:
+      minutes: 2
+    id: above_reference
   - trigger: state
     entity_id: !input fan
     to: "on"
@@ -190,9 +276,8 @@ triggers:
     id: restart
 
 actions:
-  # Manual run starts: someone switched the fan on. (When a humidity run turns
-  # the fan on, this trigger is dropped because the run holds the automation.)
-  # The timer has Restore on, so the countdown survives a restart.
+  # Fan switched on (by hand, or by this automation): start the manual countdown.
+  # While a humidity run is active, this trigger is dropped (mode: single).
   - if:
       - condition: trigger
         id: manual_start
@@ -205,9 +290,7 @@ actions:
             minutes: !input manual_runtime
       - stop: Manual run timer started
 
-  # Manual run ends, or Home Assistant started with the fan on and no countdown
-  # running (it expired while Home Assistant was down, or a humidity run was cut
-  # off by the restart). Room not humid: turn off. Room humid: humidity run.
+  # Manual countdown finished, or HA restarted.
   - if:
       - condition: trigger
         id:
@@ -236,46 +319,82 @@ actions:
           - condition: numeric_state
             entity_id: !input humidity_sensor
             below: !input high_humidity
+          - condition: template
+            value_template: >-
+              {{ not (has_reference
+                      and states(humidity_sensor) | float(0) - states(reference_sensor) | float(100) > on_offset | float) }}
         then:
           - action: homeassistant.turn_off
             target:
               entity_id: !input fan
           - stop: Manual run ended
-      # Room is humid: fall through into a humidity run.
+      # Otherwise the room is humid: fall through to a humidity run.
 
   # Humidity run
   - variables:
       start_humidity: "{{ states(humidity_sensor) | float(0) }}"
-      dry_target: >-
-        {% if trigger.id == 'rising' %}
-          {{ start_humidity + return_margin }}
-        {% else %}
-          {{ high_humidity - level_margin }}
-        {% endif %}
+      peak_humidity: "{{ states(humidity_sensor) | float(0) }}"
+      run_started: "{{ now().timestamp() }}"
+      room_is_clear: false
   - action: homeassistant.turn_on
     target:
       entity_id: !input fan
-  - delay:
-      minutes: !input min_runtime
-  - wait_template: &clear >-
-      {% set h = states(humidity_sensor) | float(100) %}
-      {% set r = states(rate_sensor) | float(1) %}
-      {{ (h <= dry_target | float and r < 0.2)
-         or (-0.15 < r < 0.15 and h < start_humidity | float + level_margin) }}
-    timeout:
-      minutes: !input max_runtime
-    continue_on_timeout: true
+  - action: timer.cancel
+    target:
+      entity_id: !input manual_timer
+  - repeat:
+      sequence:
+        - delay:
+            seconds: 30
+        - variables:
+            peak_humidity: >-
+              {{ [peak_humidity | float(0), states(humidity_sensor) | float(0)] | max }}
+            room_is_clear: &clear >-
+              {% set h = states(humidity_sensor) | float(100) %}
+              {% set r = states(rate_sensor) | float(1) %}
+              {% set ref_ok = has_reference and has_value(reference_sensor) %}
+              {% set ref = states(reference_sensor) | float(0) if ref_ok else 0 %}
+              {% set not_rising = r < 0.2 %}
+              {% set back_to_reference = ref_ok and h <= ref + off_offset %}
+              {% set settled = -settled_rate < r
+                 and h <= peak_humidity | float - drop_margin
+                 and (not ref_ok or h <= ref + on_offset | float) %}
+              {{ not_rising and (back_to_reference or settled) }}
+      until:
+        - condition: template
+          value_template: >-
+            {% set elapsed = now().timestamp() - run_started | float %}
+            {{ (elapsed >= min_runtime * 60 and room_is_clear)
+               or elapsed >= max_runtime * 60 }}
+
+  # Not settled in time: alert, then keep trying for the extra run time.
   - if:
       - condition: template
-        value_template: "{{ not wait.completed }}"
+        value_template: "{{ not room_is_clear }}"
     then:
       - variables:
           room_humidity: "{{ states(humidity_sensor) }}"
+          reference_humidity: "{{ states(reference_sensor) if has_reference else 'n/a' }}"
       - sequence: !input alert_actions
-      - wait_template: *clear
-        timeout:
-          minutes: !input extra_runtime
-        continue_on_timeout: true
+      - variables:
+          extra_started: "{{ now().timestamp() }}"
+      - repeat:
+          sequence:
+            - delay:
+                seconds: 30
+            - variables:
+                peak_humidity: >-
+                  {{ [peak_humidity | float(0), states(humidity_sensor) | float(0)] | max }}
+                room_is_clear: *clear
+          until:
+            - condition: template
+              value_template: >-
+                {{ room_is_clear
+                   or now().timestamp() - extra_started | float >= extra_runtime * 60 }}
+
   - action: homeassistant.turn_off
     target:
       entity_id: !input fan
+  - action: timer.cancel
+    target:
+      entity_id: !input manual_timer
