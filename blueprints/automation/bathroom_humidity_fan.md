@@ -1,6 +1,6 @@
 # Bathroom humidity vent fan
 
-Turns a bathroom vent fan on when a shower makes humidity rise fast. Keeps it on until humidity is back near where it started (or has leveled off), alerts you if the fan can't clear the room, and shuts off fans someone switched on by hand, even across a Home Assistant restart.
+Turns a bathroom vent fan on when a shower makes humidity rise fast or pushes the bathroom well above a nearby reference room. Keeps it on until the bathroom is back near the reference room, or has come down from its peak and stopped falling. Alerts you if the fan can't clear the room, and shuts off fans someone switched on by hand, even across a Home Assistant restart.
 
 Blueprint file: [`bathroom_humidity_fan.yaml`](bathroom_humidity_fan.yaml)
 
@@ -12,24 +12,31 @@ These words have a specific meaning in this blueprint and this doc.
 - **Manual run**: the fan switched on by a person.
 - **Fast rise**: humidity rising faster than the fast-rise rate for 1 minute.
 - **Hard limit**: the humidity level that turns the fan on as a backup if a fast rise was missed.
+- **Reference sensor**: an optional humidity sensor in a nearby room that showers don't affect (e.g. the bedroom next door). It says what "normal" humidity is right now.
 - **Start humidity**: humidity at the moment a humidity run started.
-- **Dry target**: the level a humidity run aims to get back to.
-- **Leveled off**: humidity has stopped changing (rate between -0.15 and 0.15 %/min).
+- **Peak humidity**: the highest bathroom humidity seen during the current humidity run.
+- **Settled**: humidity is no longer falling faster than the settled rate (default 0.15 %/min) and not rising (below 0.2 %/min).
 - **Rate helper**: the Derivative helper that gives the humidity rate in %/min.
 - **Manual timer**: the Timer helper that counts down a manual run.
 
 ## What it does
 
-- **Turns on** after a fast rise (default 1 %/min for 1 minute, which catches a shower early), or when humidity stays above the hard limit (default 75%) for 2 minutes.
-- **Turns off** after the minimum run time (default 10 min) once either:
-  - humidity is at or below the dry target and no longer rising (rate below 0.2 %/min). For a humidity run started by a fast rise, the dry target is start humidity + return margin (default 3%); or
-  - humidity has leveled off within the leveled-off margin (default 10%) of start humidity. This covers humid days when the whole house is damp. Once humidity stops changing, the fan isn't removing water any more.
-  - For a humidity run started by the hard limit, or one that came from a manual run, the dry target is the hard limit minus the leveled-off margin (65% with defaults).
-- **Alerts:** if the room isn't clear after "Alert after" (default 60 min), it runs your alert actions. It keeps trying for "Extra run time after alert" (default 60 min), then turns the fan off regardless. `room_humidity` and `start_humidity` can be used in alert templates.
-- **Manual runs:** when someone turns the fan on, the manual timer starts for "Manual run time" (default 20 min). When it finishes, if the fan is still on: room not humid → fan off; room humid (a fast rise, or above the hard limit) → it carries on as a humidity run. This replaces simple "turn the fan off after N minutes" automations.
-- **Restarts:** the manual timer has Restore on, so the countdown survives a restart. If Home Assistant starts with the fan on and no countdown running (the manual timer ran out while Home Assistant was down, or a humidity run was cut off), it checks right away: not humid → off, humid → humidity run. If Restore is off on the manual timer, the fan just turns off at startup when the room isn't humid.
+- **Turns on** when any of these happens:
+  - a fast rise (default 1 %/min for 1 minute), which catches a shower early;
+  - with a reference sensor, the bathroom stays more than "Above reference to turn on" (default 10%) above the reference room for 2 minutes;
+  - humidity stays above the hard limit (default 80%) for 2 minutes, as a backup.
+- **Turns off** after the minimum run time (default 10 min), once humidity isn't rising and either:
+  - with a reference sensor, the bathroom is within "Above reference to turn off" (default 5%) of the reference room; or
+  - humidity has dropped at least "Drop from peak" (default 5%) below the peak humidity and has settled. With a reference sensor, the bathroom must also be within "Above reference to turn on" of the reference room for this to count.
+- **Why the peak matters:** during a shower the bathroom often levels off around 80–85%. Humidity has stopped changing, but the room isn't dry. Requiring a drop from the peak keeps the fan on through that plateau, and through a second shower right after the first.
+- **Why the reference sensor helps:** it gives a real "dry enough" target that follows the weather. On a humid day the whole house may sit at 70%+, and the bathroom can't get back to a fixed number. Without a reference sensor the blueprint still works, using the drop-from-peak rule alone. If the reference sensor goes offline, it falls back to that rule.
+- **Alerts:** if the room isn't clear after "Alert after" (default 60 min), it runs your alert actions, then keeps trying for "Extra run time after alert" (default 60 min) and turns the fan off regardless. `room_humidity`, `start_humidity`, `peak_humidity` and `reference_humidity` can be used in alert templates.
+- **Manual runs:** when someone turns the fan on, the manual timer starts for "Manual run time" (default 20 min). When it finishes, if the fan is still on: room not humid → fan off; room humid (a fast rise, above the reference by the turn-on amount, or above the hard limit) → it carries on as a humidity run.
+- **Restarts:** the manual timer has Restore on, so the countdown survives a restart. If Home Assistant starts with the fan on and no countdown running, it checks right away: not humid → off, humid → humidity run.
 - Works with a `fan` or a `switch` entity.
 - Runs in `single` mode: during a humidity run, other triggers are ignored silently. That is also why the automation turning the fan on doesn't start a manual run.
+- Needs Home Assistant 2025.4 or later (the run updates the peak humidity inside a loop).
+- `Return margin` and `Leveled-off margin` from earlier versions no longer do anything. They are kept so existing automations still load.
 
 ## Required helpers (one set per bathroom)
 
@@ -50,6 +57,7 @@ The max sub-interval matters: many Zigbee humidity sensors (e.g. SONOFF SNZB-02P
 
 ## Hardware per bathroom
 
+- Optional, but recommended: a humidity sensor in a nearby room to use as the reference sensor. It can be shared by several bathrooms.
 - A humidity sensor (`sensor` with `device_class: humidity`, e.g. `sensor.bathroom_humidity`) where the shower's moisture reaches it, but not in the spray.
 - A vent fan Home Assistant can switch (a `fan` entity such as `fan.bathroom_vent_fan`, or a `switch` on the fan circuit).
 
@@ -58,15 +66,16 @@ The max sub-interval matters: many Zigbee humidity sensors (e.g. SONOFF SNZB-02P
 1. Create the rate helper (Derivative sensor, e.g. `sensor.bathroom_humidity_rate`) and the manual timer (Timer with Restore on, e.g. `timer.bathroom_fan_manual`).
 2. Import the blueprint from its GitHub URL:
    `https://github.com/sirmeili/meiBlueprints/blob/main/blueprints/automation/bathroom_humidity_fan.yaml`
-3. Create an automation from it: pick the humidity sensor, rate helper, fan and manual timer. Adjust settings; add alert actions.
+3. Create an automation from it: pick the humidity sensor, rate helper, fan and manual timer, and the reference sensor if you have one. Adjust settings; add alert actions.
 4. Disable older automations that switch the same fan, so they don't fight.
 
 ## Tuning tips
 
 - Showers not detected → lower the fast-rise rate (try 0.5 %/min). Sensors far from the shower see slower rises.
-- Fan stops while the room still feels damp → lower the return margin or the leveled-off margin.
-- Fan runs too long on humid days → raise the leveled-off margin.
-- Sensors can read several % off. A steady offset barely matters, because the blueprint compares the room to its own start humidity. Correct it with the sensor's calibration setting if needed.
+- Fan stops while the room still feels damp → lower "Above reference to turn off", or raise "Drop from peak".
+- Fan runs long after the room feels dry → raise "Above reference to turn off". Set it a little above the gap the bathroom and reference room normally have (check both sensors' history at a time nobody has showered).
+- Fan turns on with no shower on humid days → raise "Above reference to turn on" or the hard limit.
+- Sensors can read several % off. A steady offset between the bathroom and reference sensors is fine: it is what "Above reference to turn off" allows for. Correct a sensor with its calibration setting if needed.
 
 ## Example alert action
 
@@ -76,5 +85,5 @@ The max sub-interval matters: many Zigbee humidity sensors (e.g. SONOFF SNZB-02P
     title: Bathroom still humid
     message: >-
       The vent fan has run for an hour and humidity is still {{ room_humidity }}%
-      (it started at {{ start_humidity }}%). Check the fan or the door.
+      (peak {{ peak_humidity }}%, next room {{ reference_humidity }}%). Check the fan or the door.
 ```
