@@ -15,7 +15,7 @@ These words have a specific meaning in this blueprint and this doc.
 - **Reference sensor**: an optional humidity sensor in a nearby room that showers don't affect (e.g. the bedroom next door). It says what "normal" humidity is right now.
 - **Start humidity**: humidity at the moment a humidity run started.
 - **Peak humidity**: the highest bathroom humidity seen during the current humidity run.
-- **Settled**: humidity is no longer falling faster than the settled rate (default 0.15 %/min) and not rising (below 0.2 %/min).
+- **Settled**: humidity is no longer falling faster than the settled rate (default 0.15 %/min) and not rising (below 0.2 %/min). It has to stay that way for "Settled for" (default 3 min) to count, because the rate helper briefly reads close to 0 between sensor updates.
 - **Rate helper**: the Derivative helper that gives the humidity rate in %/min.
 - **Manual timer**: the Timer helper that counts down a manual run.
 
@@ -27,7 +27,7 @@ These words have a specific meaning in this blueprint and this doc.
   - humidity stays above the hard limit (default 80%) for 2 minutes, as a backup.
 - **Turns off** after the minimum run time (default 10 min), once humidity isn't rising and either:
   - with a reference sensor, the bathroom is within "Above reference to turn off" (default 5%) of the reference room; or
-  - humidity has dropped at least "Drop from peak" (default 5%) below the peak humidity and has settled. With a reference sensor, the bathroom must also be within "Above reference to turn on" of the reference room for this to count.
+  - humidity has dropped at least "Drop from peak" (default 5%) below the peak humidity and has stayed settled for "Settled for" (default 3 min). With a reference sensor, the bathroom must also be within "Above reference to turn on" of the reference room for this to count.
 - **Why the peak matters:** during a shower the bathroom often levels off around 80–85%. Humidity has stopped changing, but the room isn't dry. Requiring a drop from the peak keeps the fan on through that plateau, and through a second shower right after the first.
 - **Why the reference sensor helps:** it gives a real "dry enough" target that follows the weather. On a humid day the whole house may sit at 70%+, and the bathroom can't get back to a fixed number. Without a reference sensor the blueprint still works, using the drop-from-peak rule alone. If the reference sensor goes offline, it falls back to that rule until the sensor is back.
 - **Turned off by hand:** if someone switches the fan off during a humidity run, the run ends there (within about 30 seconds) with no alert, and the fan stays off.

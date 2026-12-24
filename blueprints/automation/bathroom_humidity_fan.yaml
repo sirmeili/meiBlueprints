@@ -148,6 +148,19 @@ blueprint:
               step: 0.01
               unit_of_measurement: "%/min"
               mode: box
+        settled_hold:
+          name: Settled for
+          description: >-
+            How long humidity must stay settled (and at least "Drop from peak" below
+            the peak) before the fan stops. The rate helper briefly reads close to
+            0 between sensor updates, so a single reading isn't enough.
+          default: 3
+          selector:
+            number:
+              min: 0
+              max: 30
+              step: 0.5
+              unit_of_measurement: min
         return_margin:
           name: Return margin (no longer used)
           description: Kept so existing automations keep loading. Has no effect.
@@ -235,6 +248,7 @@ variables:
   high_humidity: !input high_humidity
   drop_margin: !input drop_margin
   settled_rate: !input settled_rate
+  settled_hold: !input settled_hold
   off_offset: !input off_offset
   min_runtime: !input min_runtime
   max_runtime: !input max_runtime
@@ -338,6 +352,7 @@ actions:
       run_started: "{{ now().timestamp() }}"
       room_is_clear: false
       fan_off: false
+      settled_since: 0
   - action: homeassistant.turn_on
     target:
       entity_id: !input fan
@@ -353,17 +368,29 @@ actions:
               {{ [peak_humidity | float(0), states(humidity_sensor) | float(0)] | max }}
             # The reference sensor is checked again on every pass, so a run that
             # started while it was offline uses it once it is back.
+            settled_now: &settled_now >-
+              {% set h = states(humidity_sensor) | float(100) %}
+              {% set r = states(rate_sensor) | float(1) %}
+              {% set ref_ok = reference_configured and has_value(reference_sensor) %}
+              {% set ref = states(reference_sensor) | float(0) if ref_ok else 0 %}
+              {{ -settled_rate < r < 0.2
+                 and h <= peak_humidity | float - drop_margin
+                 and (not ref_ok or h <= ref + on_offset | float) }}
+            # When the current settled stretch began (0 = not settled). One
+            # reading near 0 between sensor updates no longer ends the run.
+            settled_since: &settled_since >-
+              {% if not settled_now %}0
+              {% elif settled_since | float(0) > 0 %}{{ settled_since }}
+              {% else %}{{ now().timestamp() }}{% endif %}
             room_is_clear: &clear >-
               {% set h = states(humidity_sensor) | float(100) %}
               {% set r = states(rate_sensor) | float(1) %}
               {% set ref_ok = reference_configured and has_value(reference_sensor) %}
               {% set ref = states(reference_sensor) | float(0) if ref_ok else 0 %}
-              {% set not_rising = r < 0.2 %}
-              {% set back_to_reference = ref_ok and h <= ref + off_offset %}
-              {% set settled = -settled_rate < r
-                 and h <= peak_humidity | float - drop_margin
-                 and (not ref_ok or h <= ref + on_offset | float) %}
-              {{ not_rising and (back_to_reference or settled) }}
+              {% set back_to_reference = ref_ok and h <= ref + off_offset and r < 0.2 %}
+              {% set settled_long_enough = settled_since | float(0) > 0
+                 and now().timestamp() - settled_since | float(0) >= settled_hold * 60 %}
+              {{ back_to_reference or settled_long_enough }}
             # Someone switched the fan off by hand: treat it as "done".
             fan_off: &fan_off "{{ is_state(fan_entity, 'off') }}"
       until:
@@ -404,6 +431,8 @@ actions:
             - variables:
                 peak_humidity: >-
                   {{ [peak_humidity | float(0), states(humidity_sensor) | float(0)] | max }}
+                settled_now: *settled_now
+                settled_since: *settled_since
                 room_is_clear: *clear
                 fan_off: *fan_off
           until:
