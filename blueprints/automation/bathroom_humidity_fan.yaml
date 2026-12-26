@@ -6,8 +6,10 @@ blueprint:
     the bathroom is back near the reference room, or has come down from its peak and
     stopped falling, so a shower that holds the room at a steady high humidity does
     not switch the fan off. Runs your alert actions if the fan can't clear the room
-    in time. Also shuts off manual fan runs after a set time when the room isn't
-    getting humid, even across restarts.
+    in time after a shower, and stops quietly when the fan isn't helping and there
+    was no shower. Also shuts off manual fan runs after a set time when the room
+    isn't getting humid, even across restarts. The reference comparison can be
+    paused while something like a window fan is on.
 
     Needs a Derivative helper on the humidity sensor (unit time: minutes, time window
     5 min, max sub-interval 1 min) for the rate input, and a Timer helper with
@@ -61,6 +63,22 @@ blueprint:
             entity:
               domain: sensor
               device_class: humidity
+        pause_entities:
+          name: Pause the reference comparison while on (optional)
+          description: >-
+            While any of these is on (e.g. a window fan, or an "windows open"
+            toggle), the reference sensor is ignored: it won't start or stop the fan.
+            Showers still turn the fan on. Leave empty if this bathroom isn't
+            affected.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              domain:
+                - switch
+                - fan
+                - binary_sensor
+                - input_boolean
     turn_on_settings:
       name: Turning on
       icon: mdi:water-percent
@@ -103,6 +121,20 @@ blueprint:
               max: 30
               step: 0.5
               unit_of_measurement: "%"
+        reference_rise_rate:
+          name: Rising rate for the reference start
+          description: >-
+            "Above reference to turn on" only starts the fan if humidity is also
+            rising at least this fast, so humid air drifting in (open windows) with
+            no shower doesn't start it.
+          default: 0.3
+          selector:
+            number:
+              min: 0
+              max: 3
+              step: 0.05
+              unit_of_measurement: "%/min"
+              mode: box
     turn_off_settings:
       name: Turning off
       icon: mdi:fan-off
@@ -148,6 +180,19 @@ blueprint:
               step: 0.01
               unit_of_measurement: "%/min"
               mode: box
+        settled_hold:
+          name: Settled for
+          description: >-
+            How long humidity must stay settled (and at least "Drop from peak" below
+            the peak) before the fan stops. The rate helper briefly reads close to
+            0 between sensor updates, so a single reading isn't enough.
+          default: 3
+          selector:
+            number:
+              min: 0
+              max: 30
+              step: 0.5
+              unit_of_measurement: min
         return_margin:
           name: Return margin (no longer used)
           description: Kept so existing automations keep loading. Has no effect.
@@ -167,6 +212,27 @@ blueprint:
               min: 2
               max: 25
               step: 1
+              unit_of_measurement: "%"
+        no_help_minutes:
+          name: Give up after (no shower)
+          description: >-
+            For a run that wasn't started by a shower: if humidity hasn't dropped by
+            "Must drop by" after this long, the fan isn't helping. It turns off
+            quietly, with no alert.
+          default: 20
+          selector:
+            number:
+              min: 5
+              max: 120
+              unit_of_measurement: min
+        no_help_drop:
+          name: Must drop by
+          default: 2
+          selector:
+            number:
+              min: 0.5
+              max: 10
+              step: 0.5
               unit_of_measurement: "%"
         min_runtime:
           name: Minimum run time
@@ -213,7 +279,8 @@ blueprint:
         alert_actions:
           name: Alert actions
           description: >-
-            What to do when the fan can't clear the room, e.g. a phone notification.
+            What to do when the fan can't clear the room after a shower, e.g. a phone
+            notification. Runs that didn't come from a shower never alert.
             Variables room_humidity, start_humidity, peak_humidity and
             reference_humidity are available in templates.
           default: []
@@ -227,20 +294,28 @@ trigger_variables:
   humidity_sensor: !input humidity_sensor
   reference_sensor: !input reference_sensor
   on_offset: !input on_offset
+  rate_sensor: !input rate_sensor
+  reference_rise_rate: !input reference_rise_rate
+  pause_entities: !input pause_entities
 
 variables:
   fan_entity: !input fan
-  rate_sensor: !input rate_sensor
   rise_rate: !input rise_rate
   high_humidity: !input high_humidity
   drop_margin: !input drop_margin
   settled_rate: !input settled_rate
+  settled_hold: !input settled_hold
   off_offset: !input off_offset
   min_runtime: !input min_runtime
   max_runtime: !input max_runtime
   extra_runtime: !input extra_runtime
+  no_help_minutes: !input no_help_minutes
+  no_help_drop: !input no_help_drop
   reference_configured: "{{ reference_sensor | string not in ['', 'None'] }}"
-  has_reference: "{{ reference_configured and has_value(reference_sensor) }}"
+  paused: &paused >-
+    {% set p = pause_entities if pause_entities is not string else [pause_entities] %}
+    {{ p | reject('in', ['', None]) | select('is_state', 'on') | list | count > 0 }}
+  has_reference: "{{ reference_configured and has_value(reference_sensor) and not paused }}"
 
 triggers:
   - trigger: numeric_state
@@ -257,8 +332,12 @@ triggers:
     id: high
   - trigger: template
     value_template: >-
-      {{ reference_sensor | string not in ['', 'None']
+      {% set p = pause_entities if pause_entities is not string else [pause_entities] %}
+      {% set paused = p | reject('in', ['', None]) | select('is_state', 'on') | list | count > 0 %}
+      {{ not paused
+         and reference_sensor | string not in ['', 'None']
          and has_value(reference_sensor) and has_value(humidity_sensor)
+         and states(rate_sensor) | float(0) >= reference_rise_rate | float
          and states(humidity_sensor) | float(0) - states(reference_sensor) | float(100) > on_offset | float }}
     for:
       minutes: 2
@@ -338,6 +417,15 @@ actions:
       run_started: "{{ now().timestamp() }}"
       room_is_clear: false
       fan_off: false
+      settled_since: 0
+      not_helping: false
+      # A shower run: started by a fast rise or the hard limit, or humid enough
+      # either way at the start. Becomes one later if humidity climbs well above
+      # where it started.
+      shower_run: >-
+        {{ trigger.id in ['rising', 'high']
+           or states(rate_sensor) | float(0) >= rise_rate | float
+           or states(humidity_sensor) | float(0) >= high_humidity | float }}
   - action: homeassistant.turn_on
     target:
       entity_id: !input fan
@@ -349,28 +437,50 @@ actions:
         - delay:
             seconds: 30
         - variables:
-            peak_humidity: >-
+            peak_humidity: &peak >-
               {{ [peak_humidity | float(0), states(humidity_sensor) | float(0)] | max }}
+            shower_run: &shower >-
+              {{ shower_run
+                 or peak_humidity | float(0) - start_humidity | float(0) >= drop_margin | float }}
+            paused: *paused
             # The reference sensor is checked again on every pass, so a run that
             # started while it was offline uses it once it is back.
+            settled_now: &settled_now >-
+              {% set h = states(humidity_sensor) | float(100) %}
+              {% set r = states(rate_sensor) | float(1) %}
+              {% set ref_ok = reference_configured and has_value(reference_sensor) and not paused %}
+              {% set ref = states(reference_sensor) | float(0) if ref_ok else 0 %}
+              {{ -settled_rate < r < 0.2
+                 and h <= peak_humidity | float - drop_margin
+                 and (not ref_ok or h <= ref + on_offset | float) }}
+            # When the current settled stretch began (0 = not settled). One
+            # reading near 0 between sensor updates no longer ends the run.
+            settled_since: &settled_since >-
+              {% if not settled_now %}0
+              {% elif settled_since | float(0) > 0 %}{{ settled_since }}
+              {% else %}{{ now().timestamp() }}{% endif %}
             room_is_clear: &clear >-
               {% set h = states(humidity_sensor) | float(100) %}
               {% set r = states(rate_sensor) | float(1) %}
-              {% set ref_ok = reference_configured and has_value(reference_sensor) %}
+              {% set ref_ok = reference_configured and has_value(reference_sensor) and not paused %}
               {% set ref = states(reference_sensor) | float(0) if ref_ok else 0 %}
-              {% set not_rising = r < 0.2 %}
-              {% set back_to_reference = ref_ok and h <= ref + off_offset %}
-              {% set settled = -settled_rate < r
-                 and h <= peak_humidity | float - drop_margin
-                 and (not ref_ok or h <= ref + on_offset | float) %}
-              {{ not_rising and (back_to_reference or settled) }}
+              {% set back_to_reference = ref_ok and h <= ref + off_offset and r < 0.2 %}
+              {% set settled_long_enough = settled_since | float(0) > 0
+                 and now().timestamp() - settled_since | float(0) >= settled_hold * 60 %}
+              {{ back_to_reference or settled_long_enough }}
             # Someone switched the fan off by hand: treat it as "done".
             fan_off: &fan_off "{{ is_state(fan_entity, 'off') }}"
+            # No shower and humidity hasn't come down: the fan isn't helping
+            # (e.g. humid air coming in through open windows).
+            not_helping: >-
+              {{ not shower_run
+                 and now().timestamp() - run_started | float >= no_help_minutes * 60
+                 and start_humidity | float(0) - states(humidity_sensor) | float(100) < no_help_drop | float }}
       until:
         - condition: template
           value_template: >-
             {% set elapsed = now().timestamp() - run_started | float %}
-            {{ fan_off
+            {{ fan_off or not_helping
                or (elapsed >= min_runtime * 60 and room_is_clear)
                or elapsed >= max_runtime * 60 }}
 
@@ -384,10 +494,24 @@ actions:
           entity_id: !input manual_timer
       - stop: Fan turned off by hand
 
-  # Not settled in time: alert, then keep trying for the extra run time.
+  # The fan isn't helping and there was no shower: stop quietly.
   - if:
       - condition: template
-        value_template: "{{ not room_is_clear }}"
+        value_template: "{{ not_helping }}"
+    then:
+      - action: homeassistant.turn_off
+        target:
+          entity_id: !input fan
+      - action: timer.cancel
+        target:
+          entity_id: !input manual_timer
+      - stop: Fan isn't helping (no shower)
+
+  # Not clear in time after a shower: alert, then keep trying for the extra run
+  # time. A run that didn't come from a shower just stops here, without an alert.
+  - if:
+      - condition: template
+        value_template: "{{ not room_is_clear and shower_run }}"
     then:
       - variables:
           room_humidity: "{{ states(humidity_sensor) }}"
@@ -402,8 +526,10 @@ actions:
             - delay:
                 seconds: 30
             - variables:
-                peak_humidity: >-
-                  {{ [peak_humidity | float(0), states(humidity_sensor) | float(0)] | max }}
+                peak_humidity: *peak
+                paused: *paused
+                settled_now: *settled_now
+                settled_since: *settled_since
                 room_is_clear: *clear
                 fan_off: *fan_off
           until:
