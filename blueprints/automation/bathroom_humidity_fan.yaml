@@ -243,9 +243,13 @@ blueprint:
               max: 60
               unit_of_measurement: min
         max_runtime:
-          name: Alert after
-          description: Run the alert actions if the room still isn't clear after this long.
-          default: 60
+          name: Alert after the shower
+          description: >-
+            Run the alert actions if the room still isn't clear this long after the
+            shower ends (humidity 2% below its peak), so a long shower doesn't use
+            up the time. A run that isn't a shower run counts from when the fan
+            turned on, and stops without an alert.
+          default: 45
           selector:
             number:
               min: 15
@@ -259,6 +263,18 @@ blueprint:
             number:
               min: 0
               max: 240
+              unit_of_measurement: min
+        hard_cap:
+          name: Never run longer than
+          description: >-
+            Turn the fan off this long after it turned on, whatever else is going on
+            (a stuck sensor, a shower left running). Sends the alert first if it
+            hasn't been sent.
+          default: 180
+          selector:
+            number:
+              min: 30
+              max: 600
               unit_of_measurement: min
         manual_runtime:
           name: Manual run time
@@ -309,6 +325,7 @@ variables:
   min_runtime: !input min_runtime
   max_runtime: !input max_runtime
   extra_runtime: !input extra_runtime
+  hard_cap: !input hard_cap
   no_help_minutes: !input no_help_minutes
   no_help_drop: !input no_help_drop
   reference_configured: "{{ reference_sensor | string not in ['', 'None'] }}"
@@ -419,6 +436,9 @@ actions:
       fan_off: false
       settled_since: 0
       not_helping: false
+      falling_since: 0
+      alert_due: false
+      capped: false
       # A shower run: started by a fast rise or the hard limit, or humid enough
       # either way at the start. Becomes one later if humidity climbs well above
       # where it started.
@@ -442,6 +462,14 @@ actions:
             shower_run: &shower >-
               {{ shower_run
                  or peak_humidity | float(0) - start_humidity | float(0) >= drop_margin | float }}
+            # When the shower ended: humidity first 2% below the peak (0 = not
+            # yet). A new peak (a second shower) resets it.
+            falling_since: &falling >-
+              {% set h = states(humidity_sensor) | float(0) %}
+              {% if h >= peak_humidity | float(0) %}0
+              {% elif falling_since | float(0) > 0 %}{{ falling_since }}
+              {% elif h <= peak_humidity | float(0) - 2 %}{{ now().timestamp() }}
+              {% else %}0{% endif %}
             paused: *paused
             # The reference sensor is checked again on every pass, so a run that
             # started while it was offline uses it once it is back.
@@ -476,13 +504,22 @@ actions:
               {{ not shower_run
                  and now().timestamp() - run_started | float >= no_help_minutes * 60
                  and start_humidity | float(0) - states(humidity_sensor) | float(100) < no_help_drop | float }}
+            # Alert time: for a shower run, counted from when the shower ended;
+            # otherwise from when the fan turned on.
+            alert_due: >-
+              {% set t = now().timestamp() %}
+              {% if shower_run %}
+                {{ falling_since | float(0) > 0 and t - falling_since | float(0) >= max_runtime * 60 }}
+              {% else %}
+                {{ t - run_started | float >= max_runtime * 60 }}
+              {% endif %}
+            capped: &capped "{{ now().timestamp() - run_started | float >= hard_cap * 60 }}"
       until:
         - condition: template
           value_template: >-
             {% set elapsed = now().timestamp() - run_started | float %}
-            {{ fan_off or not_helping
-               or (elapsed >= min_runtime * 60 and room_is_clear)
-               or elapsed >= max_runtime * 60 }}
+            {{ fan_off or not_helping or alert_due or capped
+               or (elapsed >= min_runtime * 60 and room_is_clear) }}
 
   # Fan switched off by hand during the run: end the run without an alert.
   - if:
@@ -521,6 +558,7 @@ actions:
       - sequence: !input alert_actions
       - variables:
           extra_started: "{{ now().timestamp() }}"
+      # The extra run time (it also stops at the overall limit).
       - repeat:
           sequence:
             - delay:
@@ -532,10 +570,11 @@ actions:
                 settled_since: *settled_since
                 room_is_clear: *clear
                 fan_off: *fan_off
+                capped: *capped
           until:
             - condition: template
               value_template: >-
-                {{ fan_off or room_is_clear
+                {{ fan_off or room_is_clear or capped
                    or now().timestamp() - extra_started | float >= extra_runtime * 60 }}
 
   - action: homeassistant.turn_off
